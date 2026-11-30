@@ -8,7 +8,7 @@
 // Caller is responsible for passing active_algorithms (parse-time constant)
 // so that groupSorted can use size: active_algorithms.size().
 
-include { SEGMENTATION_LST_AI       } from '../../modules/local/segmentation/lst_ai/main'
+include { SEGMENTATION_LST_AI        } from '../../modules/local/segmentation/lst_ai/main'
 include { SEGMENTATION_SAMSEG       } from '../../modules/local/segmentation/samseg/main'
 include { SEGMENTATION_WMH_SYNTHSEG } from '../../modules/local/segmentation/wmh_synthseg/main'
 include { SEGMENTATION_FAST_OUTLIER } from '../../modules/local/segmentation/fast_outlier/main'
@@ -66,12 +66,12 @@ workflow SEGMENTATION {
           .map { meta, img, txs, mni -> [meta, img, mni, txs] }
     }
 
-    // --- LST-AI (pre-N4 native-stripped → warp to MNI) ---
+    // --- LST-AI (pre-N4 native-stripped → warp mask + prob to MNI) ---
     ch_lst_ai_in = ch_t1_pre_n4.join(ch_flair_pre_n4)
     SEGMENTATION_LST_AI(ch_lst_ai_in)
 
     TRANSFORM_LST_AI_MASK_TO_MNI(
-        SEGMENTATION_LST_AI.out.binary_mask
+        SEGMENTATION_LST_AI.out.lesion_mask
             .join(ch_session_transforms.map { meta, t1_tx, fl_tx -> [meta, fl_tx] })
             .combine(ch_mni_template)
             .map { meta, mask, txs, mni -> [meta, mask, mni, txs] }

@@ -1,58 +1,85 @@
 process SEGMENTATION_LST_AI {
     tag "$meta.id"
     label 'process_gpu'
-    container 'frheault/sf-lesionflow-lst_ai:1.1.0'
+    container "${ task.ext.gpu ?
+        "jqmcginnis/lst-ai:v2.0.0rc1" :
+        "jqmcginnis/lst-ai:v2.0.0rc1-cpu"}"
+    containerOptions((workflow.containerEngine == 'docker') ? '--entrypoint "" --user $(id -u):$(id -g)' : '')
 
     input:
     tuple val(meta), path(t1), path(flair)
 
     output:
-    tuple val(meta), path("lst_ai.nii.gz")     , emit: binary_mask
-    tuple val(meta), path("lst_ai_prob.nii.gz"), emit: probability_map
-    path "versions.yml"                        , emit: versions
+    tuple val(meta), path("*__space-flair_label-WMlesion_desc-lst_mask.nii.gz") , emit: lesion_mask
+    tuple val(meta), path("*__mask_lesion_stats.csv")                           , emit: lesion_stats
+    tuple val(meta), path("*__space-flair_seg-WMlesion_desc-lst_probseg.nii.gz"), emit: probability_map
+    tuple val(meta), path("*__space-flair_label-WMlesion_desc-lst_dseg.nii.gz") , emit: lesion_dseg      , optional: true
+    tuple val(meta), path("*__annotated_lesion_stats.csv")                      , emit: lesion_stats_dseg, optional: true
+    path "versions.yml", emit: versions
 
     when:
     task.ext.when == null || task.ext.when
 
     script:
-    def use_gpu = task.ext.gpu
-    def device = use_gpu ? "0" : "cpu"
+    def prefix = task.ext.prefix ?: "${meta.id}"
+    def device = task.ext.gpu ? "--device 0" : "--device cpu"
+    def nthreads = task.ext.single_thread ? 1 : task.cpus
+    def threshold = task.ext.threshold != null ? "--threshold ${task.ext.threshold}" : ""
+    def lesion_threshold = task.ext.lesion_threshold != null ? "--lesion_threshold ${task.ext.lesion_threshold}" : ""
+    def clipping = task.ext.clipping ? "--clipping ${task.ext.clipping}" : ""
+    def stripped = task.ext.stripped ? "--stripped" : ""
+    def segment_only = task.ext.segment_only ? "--segment_only" : ""
+    def fast_mode = task.ext.fast_mode ? "--fast-mode" : ""
+
     """
-    export CUDA_VISIBLE_DEVICES=${use_gpu ? '0' : '-1'}
-    export TF_FORCE_GPU_ALLOW_GROWTH=true
-    export TF_GPU_ALLOCATOR=cuda_malloc_async
-    export TF_CPP_MIN_LOG_LEVEL=2
-    export OMP_NUM_THREADS=${task.cpus}
-    export PYTHONNOUSERSITE=1
-    unset PYTHONPATH
-    export TORCH_HOME="\$(pwd)/.cache/torch"
-    export MPLCONFIGDIR="\$(pwd)/.cache/matplotlib"
+    export OMP_NUM_THREADS=$nthreads
+    export MKL_NUM_THREADS=$nthreads
+    export OPENBLAS_NUM_THREADS=$nthreads
+    export ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=$nthreads
 
-    mkdir -p tmp_out
-    lst_ai_prob.py --output_prob lst_ai_prob.nii.gz --work_dir lst_work \
-        --t1 ${t1} --flair ${flair} --output tmp_out --segment_only --stripped --device ${device} --threads ${task.cpus}
+    lst \
+        $device \
+        --t1 $t1 \
+        --flair $flair \
+        --output lst_output \
+        --temp lst_temp \
+        --threads $nthreads \
+        --probability_map \
+        $threshold \
+        $lesion_threshold \
+        $clipping \
+        $stripped \
+        $segment_only \
+        $fast_mode
 
-    if [ -f "tmp_out/space-flair_seg-lst.nii.gz" ]; then
-        mv tmp_out/space-flair_seg-lst.nii.gz lst_ai.nii.gz
-    else
-        echo "Error: LST-AI output missing" >&2
-        exit 1
+    mv lst_output/space-flair_seg-lst.nii.gz ${prefix}__space-flair_label-WMlesion_desc-lst_mask.nii.gz
+    mv lst_output/lesion_stats.csv ${prefix}__mask_lesion_stats.csv
+    mv lst_output/space-flair_prob-lst.nii.gz ${prefix}__space-flair_seg-WMlesion_desc-lst_probseg.nii.gz
+
+    if [[ -f lst_output/space-flair_desc-annotated_seg-lst.nii.gz ]]; then
+        mv lst_output/space-flair_desc-annotated_seg-lst.nii.gz ${prefix}__space-flair_label-WMlesion_desc-lst_dseg.nii.gz
+        mv lst_output/annotated_lesion_stats.csv ${prefix}__annotated_lesion_stats.csv
     fi
-    rm -rf tmp_out lst_work
+
+    rm -rf lst_temp lst_output
 
     cat <<-END_VERSIONS > versions.yml
     "${task.process}":
-        lst_ai: 2.0.0
+        lst-ai: \$(pip show lst-ai 2>/dev/null | sed -n 's/^Version: //p')
     END_VERSIONS
     """
 
     stub:
     """
-    touch lst_ai.nii.gz
-    touch lst_ai_prob.nii.gz
+    lst -h
+
+    touch test__space-flair_label-WMlesion_desc-lst_mask.nii.gz
+    touch test__mask_lesion_stats.csv
+    touch test__space-flair_seg-WMlesion_desc-lst_probseg.nii.gz
+
     cat <<-END_VERSIONS > versions.yml
     "${task.process}":
-        lst_ai: 2.0.0
+        lst-ai: \$(pip show lst-ai 2>/dev/null | sed -n 's/^Version: //p')
     END_VERSIONS
     """
 }

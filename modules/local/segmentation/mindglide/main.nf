@@ -22,12 +22,17 @@ process SEGMENTATION_MINDGLIDE {
     export TORCH_HOME="\$(pwd)/.cache/torch"
     export MPLCONFIGDIR="\$(pwd)/.cache/matplotlib"
 
+    # Resolve conform_synthseg.py from Nextflow bin/ before anything can shadow it in PATH.
+    # Inside Docker only the work directory is mounted; using the absolute path avoids
+    # broken-symlink / relative-path issues identical to the wmh_synthseg fix.
+    _CONFORM_SCRIPT=\$(which conform_synthseg.py)
+
     # mindglide_prob.py == `mindglide`, plus the lesion-channel softmax (argmaxed and
     # discarded upstream) saved as multiclass_prob.nii.gz -- see its docstring.
     MINDGLIDE_PROB_LABEL=${label_id} mindglide_prob.py -i ${flair} -o multiclass.nii.gz --device ${device}
 
-    conform_synthseg.py --input multiclass.nii.gz --ref ${flair} --output mindglide.nii.gz --label_id ${label_id}
-    conform_synthseg.py --input multiclass_prob.nii.gz --ref ${flair} --output mindglide_prob.nii.gz --continuous
+    \$_CONFORM_SCRIPT --input multiclass.nii.gz --ref ${flair} --output mindglide.nii.gz --label_id ${label_id}
+    \$_CONFORM_SCRIPT --input multiclass_prob.nii.gz --ref ${flair} --output mindglide_prob.nii.gz --continuous
     rm -f multiclass.nii.gz multiclass_prob.nii.gz
 
     cat <<-END_VERSIONS > versions.yml

@@ -36,6 +36,16 @@ def helpMessage() {
       --publish_dir_mode [str]      Nextflow publishDir mode (default: 'symlink'; use 'copy' to archive results).
       --publish_intermediates [bool] Publish native-space preprocessing under ses-*/preproc/ (default: true).
       --publish_native [bool]       Also publish native-space lesion outputs under ses-*/native/ (default: false).
+      --skip_preproc                Skip MNI preprocessing: run only native-compatible algorithms
+                                    (wmh_synthseg, shivai, lst_ai, samseg, mars_wmh, mindglide)
+                                    directly on raw BIDS data. No --mni_template required.
+                                    --fs_license still required for SAMSEG (skip with
+                                    --skip_algorithms samseg if unavailable).
+      --consensus_space [str]       Space in which masks are registered before STAPLE consensus:
+                                    'native' (default when --skip_preproc) or 'mni'.
+                                    'native' uses the raw FLAIR as the STAPLE grid reference.
+                                    'mni'    warps masks to MNI space before STAPLE (requires
+                                             --mni_template; only supported with --skip_preproc).
       --help                        Display this help message.
     """.stripIndent()
 }
@@ -61,16 +71,19 @@ params.template_space            = 'MNI'
 params.publish_dir_mode          = 'symlink'
 params.publish_intermediates     = true
 params.publish_native            = false
+params.skip_preproc              = false
+params.consensus_space           = 'native'
 
 // -----------------------------------------------------------------------------
 // Subworkflow & Utility Imports
 // -----------------------------------------------------------------------------
-include { PREPROCESSING   } from './subworkflows/local/preprocessing'
-include { SEGMENTATION    } from './subworkflows/local/segmentation'
-include { CONSENSUS       } from './subworkflows/local/consensus'
-include { HARMONIZATION   } from './subworkflows/local/harmonization'
-include { QC_PIPELINE     } from './subworkflows/local/qc_pipeline'
-include { PROBE_VERSIONS  } from './modules/local/probe_versions'
+include { PREPROCESSING        } from './subworkflows/local/preprocessing'
+include { SEGMENTATION         } from './subworkflows/local/segmentation'
+include { SEGMENTATION_NATIVE  } from './subworkflows/local/segmentation_native'
+include { CONSENSUS            } from './subworkflows/local/consensus'
+include { HARMONIZATION        } from './subworkflows/local/harmonization'
+include { QC_PIPELINE          } from './subworkflows/local/qc_pipeline'
+include { PROBE_VERSIONS       } from './modules/local/probe_versions'
 
 // -----------------------------------------------------------------------------
 // Channel Ingestion Workflow
@@ -80,11 +93,11 @@ workflow get_data {
         if (!params.input) {
             error "Mandatory argument --input missing. Please provide the BIDS dataset directory."
         }
-        if (!params.mni_template) {
-            error "Mandatory argument --mni_template missing. Please provide the MNI reference template."
+        if (!params.skip_preproc && !params.mni_template) {
+            error "Mandatory argument --mni_template missing. Provide the MNI reference template, or use --skip_preproc to skip MNI preprocessing."
         }
         if (!params.fs_license) {
-            error "Mandatory argument --fs_license missing. Please provide the FreeSurfer license file."
+            error "Mandatory argument --fs_license missing. Please provide the FreeSurfer license file (required for SAMSEG; skip with --skip_algorithms samseg if unavailable)."
         }
 
         input_dir = file(params.input)
@@ -115,8 +128,11 @@ workflow get_data {
             }
             .ifEmpty { error "No FLAIR files found in ${input_dir} matching sub-*/ses-*/anat/*FLAIR.nii.gz${params.participant_label ? " for participant(s): ${params.participant_label}" : ''}" }
 
-        ch_mni_template = Channel.fromPath(params.mni_template, checkIfExists: true)
-        ch_fs_license   = Channel.fromPath(params.fs_license, checkIfExists: true)
+        // mni_template is optional in native-space mode
+        ch_mni_template = params.mni_template
+            ? Channel.fromPath(params.mni_template, checkIfExists: true)
+            : Channel.empty()
+        ch_fs_license = Channel.fromPath(params.fs_license, checkIfExists: true)
 
     emit:
         t1           = ch_t1
@@ -170,138 +186,187 @@ workflow {
 
     data = get_data()
 
-    // =========================================================================
-    // PHASE 1 — Preprocessing, Coregistration & Standard-Space Projection
-    // =========================================================================
-    PREPROCESSING(
-        data.t1,
-        data.flair,
-        data.mni_template
-    )
-
-    ch_mni_paired     = PREPROCESSING.out.t1_mni.join(PREPROCESSING.out.flair_mni)
-    ch_mni_flair_only = PREPROCESSING.out.flair_mni
-    ch_mni_unstripped = PREPROCESSING.out.t1_unstripped_mni.join(PREPROCESSING.out.flair_unstripped_mni)
-
-    // =========================================================================
-    // PHASE 2 — Independent Algorithm Execution
-    // =========================================================================
-    SEGMENTATION(
-        ch_mni_paired,
-        ch_mni_flair_only,
-        ch_mni_unstripped,
-        PREPROCESSING.out.flair_unstripped_mni,
-        PREPROCESSING.out.t1_native_stripped,
-        PREPROCESSING.out.flair_native_coregistered,
-        PREPROCESSING.out.t1_pre_n4,
-        PREPROCESSING.out.flair_pre_n4,
-        PREPROCESSING.out.t1_native_unstripped,
-        PREPROCESSING.out.flair_native_unstripped,
-        PREPROCESSING.out.flair_native_full_fov,
-        PREPROCESSING.out.flair_synthstrip_mask,
-        PREPROCESSING.out.flair_native_unstripped_crop,
-        PREPROCESSING.out.session_transforms,
-        data.mni_template,
-        data.fs_license,
-        PREPROCESSING.out.brainmask_mni
-    )
-
-    // Group per-algorithm masks deterministically so STAPLE input order is stable.
+    // groupSorted: collect per-algorithm masks for STAPLE in stable alphabetical order.
     // active_algorithms is a parse-time Groovy List — groupTuple(size:) requires a
-    // plain integer, not a channel value, hence groupSorted lives here, not in the
-    // SEGMENTATION subworkflow. See nextflow-io/nextflow#1702.
+    // plain integer, not a channel value.  See nextflow-io/nextflow#1702.
     def groupSorted = { ch ->
         ch.map { meta, algo, f -> [meta, f] }
           .groupTuple(by: 0, size: active_algorithms.size())
           .map { meta, files -> [meta, files.sort { it.name }] }
     }
-    ch_all_binary_masks = groupSorted.call(SEGMENTATION.out.lesion_finalize_masks)
-    ch_all_sidecars     = groupSorted.call(SEGMENTATION.out.lesion_finalize_sidecars)
 
-    // =========================================================================
-    // PHASE 3 — STAPLE Consensus Fusion
-    // =========================================================================
-    CONSENSUS(
-        ch_mni_flair_only,
-        ch_all_binary_masks
-    )
+    // Validate --consensus_space
+    def valid_consensus_spaces = ['native', 'mni']
+    if (!valid_consensus_spaces.contains(params.consensus_space)) {
+        error "--consensus_space must be one of: ${valid_consensus_spaces.join(', ')} (got '${params.consensus_space}')"
+    }
 
-    // =========================================================================
-    // PHASE 4 — Longitudinal Harmonization
-    // =========================================================================
-    HARMONIZATION(
-        CONSENSUS.out.staple_thr90_binary
-    )
+    if (params.skip_preproc) {
+        // =====================================================================
+        // SKIP-PREPROC MODE (--skip_preproc)
+        // Level A algorithms run on raw BIDS data — no MNI preprocessing.
+        // STAPLE consensus space controlled by --consensus_space (default: native).
+        // HARMONIZATION and QC_PIPELINE are not run in this mode.
+        // =====================================================================
+        log.info "Skip-preproc mode: running Level A algorithms on raw BIDS data (consensus space: ${params.consensus_space})."
 
-    // =========================================================================
-    // PHASE 5 — Quality Control & MultiQC Reporting
-    // =========================================================================
-    def summary_html = "<dl>" +
-        "<dt>Input</dt><dd>${params.input ?: ''}</dd>" +
-        "<dt>Active Algorithms</dt><dd>" + active_algorithms.join(', ') + "</dd>" +
-        "<dt>STAPLE Threshold</dt><dd>${params.staple_threshold}</dd>" +
-        "<dt>Min Cluster Size</dt><dd>${params.staple_min_cluster_size}</dd>" +
-        "<dt>Pct Change Threshold</dt><dd>${params.pct_change_threshold}</dd>" +
-        "<dt>Lesion Brain Mask</dt><dd>${params.lesion_brainmask} (dilation ${params.lesion_brainmask_dilation} vox): ${active_algorithms.intersect(brainmask_targets).join(', ') ?: 'none'}</dd>" +
-        "<dt>Volumes</dt><dd>MNI-normalized (template grid, affine normalization of the baseline T1w)</dd>" +
-        "</dl>"
+        if (params.consensus_space == 'mni') {
+            error "--consensus_space mni with --skip_preproc is not yet implemented. Use --consensus_space native (default)."
+        }
 
-    def summary_yaml = """\
+        // ── Phase 2N — Native Independent Algorithm Execution ────────────────
+        SEGMENTATION_NATIVE(
+            data.t1,
+            data.flair,
+            data.fs_license
+        )
+
+        ch_all_binary_masks = groupSorted.call(SEGMENTATION_NATIVE.out.lesion_finalize_masks)
+        ch_all_sidecars     = groupSorted.call(SEGMENTATION_NATIVE.out.lesion_finalize_sidecars)
+
+        // ── Phase 3N — STAPLE Consensus ───────────────────────────────────────
+        // consensus_space=native (default): raw FLAIR as STAPLE grid reference.
+        // consensus_space=mni: warp masks to MNI before STAPLE — not yet
+        //   implemented (trapped above with an error).
+        CONSENSUS(
+            data.flair,
+            ch_all_binary_masks
+        )
+
+        // ── Version tracking (native) ─────────────────────────────────────────
+        def probe_keys_native = active_algorithms.toList().sort()
+        PROBE_VERSIONS(Channel.fromList(probe_keys_native))
+
+        ch_software_versions_native = PROBE_VERSIONS.out.versions
+            .mix(CONSENSUS.out.versions)
+            .map { f -> f.text.trim() }
+            .unique()
+
+        ch_software_versions_native
+            .collectFile(name: 'software_versions.yml', newLine: true, sort: true,
+                         storeDir: "${params.output}/pipeline_info")
+
+    } else {
+        // =====================================================================
+        // MNI SPACE MODE (default)
+        // Full pipeline: preprocessing → MNI-space segmentation → STAPLE →
+        // longitudinal harmonization → MultiQC report.
+        // =====================================================================
+
+        // ── Phase 1 — Preprocessing, Coregistration & Standard-Space Projection
+        PREPROCESSING(
+            data.t1,
+            data.flair,
+            data.mni_template
+        )
+
+        ch_mni_paired     = PREPROCESSING.out.t1_mni.join(PREPROCESSING.out.flair_mni)
+        ch_mni_flair_only = PREPROCESSING.out.flair_mni
+        ch_mni_unstripped = PREPROCESSING.out.t1_unstripped_mni.join(PREPROCESSING.out.flair_unstripped_mni)
+
+        // ── Phase 2 — Independent Algorithm Execution ─────────────────────────
+        SEGMENTATION(
+            ch_mni_paired,
+            ch_mni_flair_only,
+            ch_mni_unstripped,
+            PREPROCESSING.out.flair_unstripped_mni,
+            PREPROCESSING.out.t1_native_stripped,
+            PREPROCESSING.out.flair_native_coregistered,
+            PREPROCESSING.out.t1_pre_n4,
+            PREPROCESSING.out.flair_pre_n4,
+            PREPROCESSING.out.t1_native_unstripped,
+            PREPROCESSING.out.flair_native_unstripped,
+            PREPROCESSING.out.flair_native_full_fov,
+            PREPROCESSING.out.flair_synthstrip_mask,
+            PREPROCESSING.out.flair_native_unstripped_crop,
+            PREPROCESSING.out.session_transforms,
+            data.mni_template,
+            data.fs_license,
+            PREPROCESSING.out.brainmask_mni
+        )
+
+        ch_all_binary_masks = groupSorted.call(SEGMENTATION.out.lesion_finalize_masks)
+        ch_all_sidecars     = groupSorted.call(SEGMENTATION.out.lesion_finalize_sidecars)
+
+        // ── Phase 3 — STAPLE Consensus Fusion ─────────────────────────────────
+        CONSENSUS(
+            ch_mni_flair_only,
+            ch_all_binary_masks
+        )
+
+        // ── Phase 4 — Longitudinal Harmonization ──────────────────────────────
+        HARMONIZATION(
+            CONSENSUS.out.staple_thr90_binary
+        )
+
+        // ── Phase 5 — Quality Control & MultiQC Reporting ─────────────────────
+        def summary_html = "<dl>" +
+            "<dt>Input</dt><dd>${params.input ?: ''}</dd>" +
+            "<dt>Active Algorithms</dt><dd>" + active_algorithms.join(', ') + "</dd>" +
+            "<dt>STAPLE Threshold</dt><dd>${params.staple_threshold}</dd>" +
+            "<dt>Min Cluster Size</dt><dd>${params.staple_min_cluster_size}</dd>" +
+            "<dt>Pct Change Threshold</dt><dd>${params.pct_change_threshold}</dd>" +
+            "<dt>Lesion Brain Mask</dt><dd>${params.lesion_brainmask} (dilation ${params.lesion_brainmask_dilation} vox): ${active_algorithms.intersect(brainmask_targets).join(', ') ?: 'none'}</dd>" +
+            "<dt>Volumes</dt><dd>MNI-normalized (template grid, affine normalization of the baseline T1w)</dd>" +
+            "</dl>"
+
+        def summary_yaml = """\
 id: sf-lesionflow-summary
 section_name: Workflow Parameters
 plot_type: html
 data: '${summary_html}'
 """
-    ch_workflow_summary = Channel.value(summary_yaml)
-        .collectFile(name: 'workflow_summary_mqc.yaml')
+        ch_workflow_summary = Channel.value(summary_yaml)
+            .collectFile(name: 'workflow_summary_mqc.yaml')
 
-    ch_methods_desc = Channel.fromPath("${projectDir}/assets/methods_description_template.yml")
-        .collectFile(name: 'methods_description_mqc.yaml')
+        ch_methods_desc = Channel.fromPath("${projectDir}/assets/methods_description_template.yml")
+            .collectFile(name: 'methods_description_mqc.yaml')
 
-    def probe_keys = active_algorithms.toList().sort() + (('segcsvd' in active_algorithms) ? ['synthseg'] : [])
-    PROBE_VERSIONS(Channel.fromList(probe_keys))
+        def probe_keys = active_algorithms.toList().sort() + (('segcsvd' in active_algorithms) ? ['synthseg'] : [])
+        PROBE_VERSIONS(Channel.fromList(probe_keys))
 
-    ch_software_versions = PROBE_VERSIONS.out.versions
-        .mix(PREPROCESSING.out.versions)
-        .mix(CONSENSUS.out.versions)
-        .mix(HARMONIZATION.out.versions)
-        .map { f -> f.text.trim() }
-        .unique()
+        ch_software_versions = PROBE_VERSIONS.out.versions
+            .mix(PREPROCESSING.out.versions)
+            .mix(CONSENSUS.out.versions)
+            .mix(HARMONIZATION.out.versions)
+            .map { f -> f.text.trim() }
+            .unique()
 
-    ch_collated_versions = ch_software_versions
-        .collectFile(name: 'collated_versions_mqc_versions.yml', newLine: true, sort: true)
-    ch_software_versions
-        .collectFile(name: 'software_versions.yml', newLine: true, sort: true,
-                     storeDir: "${params.output}/pipeline_info")
+        ch_collated_versions = ch_software_versions
+            .collectFile(name: 'collated_versions_mqc_versions.yml', newLine: true, sort: true)
+        ch_software_versions
+            .collectFile(name: 'software_versions.yml', newLine: true, sort: true,
+                         storeDir: "${params.output}/pipeline_info")
 
-    // Registration QC triples: [meta, fixed, warped, affine]
-    ch_reg_flair_to_t1 = PREPROCESSING.out.t1_native_stripped
-        .join(PREPROCESSING.out.flair_native_coregistered)
-        .join(PREPROCESSING.out.reg_flair_to_t1_affine)
+        // Registration QC triples: [meta, fixed, warped, affine]
+        ch_reg_flair_to_t1 = PREPROCESSING.out.t1_native_stripped
+            .join(PREPROCESSING.out.flair_native_coregistered)
+            .join(PREPROCESSING.out.reg_flair_to_t1_affine)
 
-    ch_followup_base_t1 = PREPROCESSING.out.grouped_t1_meta
-        .filter { meta, base_img, cur_img, is_base -> !is_base }
-        .map { meta, base_img, cur_img, is_base -> [meta, base_img] }
-    ch_reg_t1_to_baseline = ch_followup_base_t1
-        .join(PREPROCESSING.out.reg_t1_to_baseline_warped)
-        .join(PREPROCESSING.out.reg_t1_to_baseline_affine)
+        ch_followup_base_t1 = PREPROCESSING.out.grouped_t1_meta
+            .filter { meta, base_img, cur_img, is_base -> !is_base }
+            .map { meta, base_img, cur_img, is_base -> [meta, base_img] }
+        ch_reg_t1_to_baseline = ch_followup_base_t1
+            .join(PREPROCESSING.out.reg_t1_to_baseline_warped)
+            .join(PREPROCESSING.out.reg_t1_to_baseline_affine)
 
-    ch_reg_t1_to_mni = PREPROCESSING.out.reg_baseline_to_mni_warped
-        .combine(data.mni_template)
-        .map { meta, warped_t1, mni -> [meta, mni, warped_t1] }
-        .join(PREPROCESSING.out.reg_baseline_to_mni_affine)
+        ch_reg_t1_to_mni = PREPROCESSING.out.reg_baseline_to_mni_warped
+            .combine(data.mni_template)
+            .map { meta, warped_t1, mni -> [meta, mni, warped_t1] }
+            .join(PREPROCESSING.out.reg_baseline_to_mni_affine)
 
-    QC_PIPELINE(
-        ch_mni_paired,
-        ch_all_binary_masks,
-        ch_all_sidecars,
-        CONSENSUS.out.staple_thr90_binary,
-        ch_reg_flair_to_t1,
-        ch_reg_t1_to_baseline,
-        ch_reg_t1_to_mni,
-        HARMONIZATION.out.audit_csv,
-        ch_collated_versions,
-        ch_workflow_summary,
-        ch_methods_desc
-    )
+        QC_PIPELINE(
+            ch_mni_paired,
+            ch_all_binary_masks,
+            ch_all_sidecars,
+            CONSENSUS.out.staple_thr90_binary,
+            ch_reg_flair_to_t1,
+            ch_reg_t1_to_baseline,
+            ch_reg_t1_to_mni,
+            HARMONIZATION.out.audit_csv,
+            ch_collated_versions,
+            ch_workflow_summary,
+            ch_methods_desc
+        )
+    }
 }
