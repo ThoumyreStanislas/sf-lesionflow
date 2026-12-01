@@ -38,7 +38,7 @@ class AlgorithmSelection {
     static final Map<String, String> CONTAINER = [
         lst_ai      : 'jqmcginnis/lst-ai:v2.0.0rc1-cpu',
         samseg      : 'freesurfer/freesurfer:7.4.1',
-        wmh_synthseg: 'frheault/sf-lesionflow-wmh_synthseg:1.0.0',
+        wmh_synthseg: 'docker.io/stanislasthoumyre/wmh-synthseg-minimal:1.0.0',
         fast_outlier: 'frheault/sf-lesionflow-fast_outlier:1.0.0',
         flames      : 'frheault/sf-lesionflow-flames:1.0.0',
         truenet     : 'frheault/sf-lesionflow-truenet:1.0.0',
@@ -48,7 +48,7 @@ class AlgorithmSelection {
         mars_wmh    : 'ghcr.io/miac-research/wmh-nnunet:1.0.2',
         bawil       : 'frheault/sf-lesionflow-bawil:1.0.0',
         mimosa      : 'frheault/sf-lesionflow-mimosa:1.0.0',
-        shivai      : 'frheault/sf-lesionflow-shivai:1.0.0',
+        shivai      : 'stanislasthoumyre/shivai:2.0.0',
         mindglide   : 'frheault/sf-lesionflow-mindglide:1.0.0',
         synthseg    : 'freesurfer/freesurfer:7.4.1'   // PREPROC_SYNTHSEG (SegCSVD's parcellation input)
     ]
